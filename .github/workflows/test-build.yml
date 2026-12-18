@@ -1,0 +1,101 @@
+# Adapted from https://github.com/wtsi-npg/samtools_container
+
+name: "Test build"
+
+# Temporary: build the images through docker/Makefile and smoke-test them on
+# pull requests. Nothing is pushed. To be replaced by build-and-publish on tag.
+on:
+  pull_request:
+    branches:
+      - devel
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        shell: bash -e -o pipefail {0}
+
+    env:
+      DOCKER_PREFIX: "ghcr.io/makefile-test"
+      IRODS_VERSIONS: "4.2.11"
+      LATEST_IRODS_VERSION: "4.2.11"
+
+    steps:
+      - name: "Checkout code"
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v4
+
+      - name: "Dry run"
+        run: |
+          cd docker
+          git describe --always
+          make -n DOCKER_PREFIX=$DOCKER_PREFIX
+          echo "------ push"
+          make -n push DOCKER_PREFIX=$DOCKER_PREFIX
+
+      - name: "Build with make"
+        run: |
+          cd docker
+          docker buildx use default
+          make DOCKER_PREFIX=$DOCKER_PREFIX
+
+      - name: "Check tags"
+        run: |
+          tag=$(git describe --always)
+          docker images "$DOCKER_PREFIX/tears"
+          latest=$(docker image inspect -f '{{.Id}}' "$DOCKER_PREFIX/tears:latest")
+          want=$(docker image inspect -f '{{.Id}}' "$DOCKER_PREFIX/tears:$tag-irods-$LATEST_IRODS_VERSION")
+          [ "$latest" = "$want" ] || { echo "FAIL: latest is not the $LATEST_IRODS_VERSION image"; exit 1; }
+          echo "latest -> $tag-irods-$LATEST_IRODS_VERSION: OK"
+
+      - name: "Smoke test"
+        run: |
+          tag=$(git describe --always)
+          for v in $IRODS_VERSIONS; do
+            img="$DOCKER_PREFIX/tears:$tag-irods-$v"
+            echo "### $img"
+            docker run --rm "$img" bash -c '
+              set -e
+              . /etc/os-release; echo "$PRETTY_NAME"
+              dpkg-query -W irods-runtime
+              tears -h
+              if ldd /usr/local/bin/tears | grep "not found"; then
+                echo "FAIL: unresolved libraries"; exit 1
+              fi
+              ldd /usr/local/bin/tears'
+          done
+
+      - name: "Clean-up checks"
+        run: |
+          tag=$(git describe --always)
+          for v in $IRODS_VERSIONS; do
+            docker run --rm "$DOCKER_PREFIX/tears:$tag-irods-$v" bash -c '
+              set -e
+              [ "$LC_ALL" = "en_GB.UTF-8" ] || { echo "FAIL: LC_ALL not set"; exit 1; }
+              if [ -n "${DEBIAN_FRONTEND:-}" ]; then echo "FAIL: DEBIAN_FRONTEND set in image"; exit 1; fi
+              for p in gpg gpg-agent libssl-dev irods-dev; do
+                if dpkg-query -W -f="\${Status}" "$p" 2>/dev/null | grep -q "install ok installed"; then
+                  echo "FAIL: $p still installed"; exit 1
+                fi
+              done
+              n=$(find /var/lib/apt/lists -type f ! -name lock | wc -l)
+              [ "$n" -eq 0 ] || { echo "FAIL: apt lists not cleaned"; exit 1; }
+              echo "OK"'
+          done
+
+      - name: "Executables to wrap"
+        run: |
+          tag=$(git describe --always)
+          docker run --rm "$DOCKER_PREFIX/tears:$tag-irods-$LATEST_IRODS_VERSION" \
+            find /usr/local/bin -type f -perm -u+x -printf '%f\n' | sort
+
+      - name: "Image size"
+        if: always()
+        run: docker image ls "$DOCKER_PREFIX/tears"
